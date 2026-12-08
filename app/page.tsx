@@ -434,7 +434,7 @@ export default function Home() {
   const locationRequestRef = useRef<Promise<Coordinates | null> | null>(null);
   const pendingChatRef = useRef(false);
   const messageIdRef = useRef(2);
-  const baseShops = useMemo<RamenShop[]>(() => RAMEN_SHOPS.map((shop) => ({ ...shop, dataStatus: "unverified" })), []);
+  const baseShops = useMemo<RamenShop[]>(() => RAMEN_SHOPS.map((shop) => ({ ...shop, dataStatus: "verified" })), []);
   const shops = useMemo(() => [...verifiedShops, ...communityShops, ...baseShops], [verifiedShops, communityShops, baseShops]);
 
   useEffect(() => {
