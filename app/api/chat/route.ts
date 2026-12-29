@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { RAMEN_SHOPS } from "../../ramen-data";
-import { recommendShops, analyzeRecommendationIntent, distanceBetweenKm } from "../../recommendation";
+import { hasPlaceholderDetails } from "../../shop-quality";
+import { recommendShops, analyzeRecommendationIntent, distanceBetweenKm, selectCandidatePool } from "../../recommendation";
 import embeddingsData from "../../embeddings.json";
 
 export const dynamic = "force-dynamic";
@@ -93,22 +94,26 @@ export async function POST(request: Request) {
         if (!embeddings || embeddings.length === 0) throw new Error("No embeddings found");
 
         // 4. Calculate Scores (Hybrid Search)
-        const candidates = RAMEN_SHOPS.map(shop => {
+        const regionShops = RAMEN_SHOPS.filter((shop) =>
+          (!intent.mentionedRegion || shop.region.includes(intent.mentionedRegion) || shop.district.includes(intent.mentionedRegion)) &&
+          (activeRegion === "전국" || shop.region.includes(activeRegion)));
+        const pool = selectCandidatePool(regionShops, prompt, intent, userLocation);
+        const candidates = pool.map(shop => {
+          const menuKnown = !hasPlaceholderDetails(shop);
           // Hard Filters
           if (intent.vegetarian && !shop.vegetarian) return null;
           if (intent.avoidPork && shop.containsPork) return null;
-          if (intent.dayOfWeek && shop.closed.includes(intent.dayOfWeek)) return null;
-          
-          if (intent.mentionedRegion && !shop.region.includes(intent.mentionedRegion) && !shop.district.includes(intent.mentionedRegion)) return null;
-          if (activeRegion !== "전국" && !shop.region.includes(activeRegion)) return null;
+          if (menuKnown && intent.dayOfWeek && shop.closed.includes(intent.dayOfWeek)) return null;
 
           // Base Cosine Similarity
           const shopEmbedding = embeddings.find((e: any) => e.id === shop.id)?.embedding;
           let simScore = 0;
-          if (shopEmbedding) simScore = cosineSimilarity(userVector, shopEmbedding);
+          // 메뉴가 확인되지 않은 매장의 임베딩은 자동 생성된 메뉴로 만든 값이라 쓰지 않는다.
+          if (menuKnown && shopEmbedding) simScore = cosineSimilarity(userVector, shopEmbedding);
 
           // Boosts
           let boost = 0;
+          if (menuKnown) {
           if (intent.wantsKarai && shop.spiciness > 0) boost += 0.2;
           if (intent.avoidSpicy && shop.spiciness > 1) boost -= 0.5;
           if (intent.preferredBases.some(base => shop.bases?.includes(base))) boost += 0.2;
@@ -118,6 +123,7 @@ export async function POST(request: Request) {
           if (intent.wantsPaitan && (shop.brothStyle === "paitan" || shop.types.includes("tonkotsu") || shop.types.includes("miso"))) boost += 0.2;
           if (intent.wantsTsukemen && shop.types.includes("tsukemen")) boost += 0.25;
           if (intent.wantsDry && shop.types.includes("mazesoba")) boost += 0.25;
+          }
           
           let distKm = null;
           if (userLocation) {
@@ -143,15 +149,19 @@ export async function POST(request: Request) {
         const top15 = candidates.slice(0, 15);
 
         // 6. Augmented Generation via GPT-4o-mini
-        const contextData = top15.map(c => ({
-          id: c.shop.id,
-          name: c.shop.name,
-          address: c.shop.address,
-          signature: c.shop.signature,
-          types: c.shop.types,
-          tags: c.shop.tags,
-          distanceKm: c.distKm ? Math.round(c.distKm * 10) / 10 : null
-        }));
+        const contextData = top15.map(c => {
+          const menuKnown = !hasPlaceholderDetails(c.shop);
+          return {
+            id: c.shop.id,
+            name: c.shop.name,
+            address: c.shop.address,
+            menuKnown,
+            ...(menuKnown
+              ? { signature: c.shop.signature, types: c.shop.types, tags: c.shop.tags }
+              : {}),
+            distanceKm: c.distKm ? Math.round(c.distKm * 10) / 10 : null
+          };
+        });
 
         const systemMessage = `당신은 '라멘 사마(Ramen-sama)'라는 이름의 일본 라멘 전문 AI 어시스턴트입니다.
 당신은 사용자의 감정, 위치, 취향을 깊이 이해해 최적의 라멘집을 추천합니다.
@@ -171,7 +181,7 @@ ${JSON.stringify(contextData)}
 3. 거리가 제공된 경우 사용자 위치에서 가까운 순서를 우선적으로 고려하세요. 사용자가 '5km 이내' 등 특정 거리 조건을 명시했다면, 반드시 그 조건에 맞는 매장만 추천해야 합니다.
 4. 만약 위 후보 매장 중에 사용자의 조건에 맞는 곳이 하나도 없거나(빈 배열 반환), 사용자가 라멘과 전혀 무관한 엉뚱한 질문을 한 경우: recommendations를 빈 배열([])로 두고, reply_text에 "현재 조건으로는 찰떡같은 라멘집을 찾지 못했어요 😭 조건을 조금 넓혀서 다시 물어봐 주시겠어요?" (또는 상황에 맞는 거절 멘트) 라고 친절하게 응답하세요.
 5. 추천할 매장의 shopId, reason(친근한 말투의 추천 이유)을 JSON으로 응답하세요.
-
+6. menuKnown이 false인 매장은 위치만 확인된 곳입니다. 메뉴, 맛, 가격, 영업시간을 지어내지 말고, reason에 메뉴 확인이 필요하다고 적으세요.
 
 [출력 JSON 형식을 정확히 지키세요]
 {

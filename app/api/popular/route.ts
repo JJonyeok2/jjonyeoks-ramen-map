@@ -55,8 +55,12 @@ export async function GET() {
       }
     }
 
+    // 순위에 기본 데이터에 없는 매장이 있을 때만 DB를 조회한다. (첫 화면 응답 지연 방지)
+    const baseIds = new Set(RAMEN_SHOPS.map((shop) => shop.id));
+    const needsCommunity = popularList.some((item) => !baseIds.has(item.id));
+
     let communityShops: any[] = [];
-    try {
+    if (needsCommunity) try {
       const approved = await db.select().from(ramenShops).where(eq(ramenShops.status, "APPROVED"));
       communityShops = approved.map((shop) => {
         const { region, district } = parseRegionAndDistrict(shop.address || "");

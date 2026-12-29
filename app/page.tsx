@@ -17,6 +17,7 @@ import {
   type RamenShop,
   type RamenType,
 } from "./ramen-data";
+import { getDisplayMenu, hasPlaceholderDetails } from "./shop-quality";
 import {
   analyzeRecommendationIntent,
   distanceBetweenKm,
@@ -59,6 +60,8 @@ type ChatMessage = {
   text: string;
   recommendations?: ChatRecommendation[];
 };
+
+type PopularShop = RamenShop & { clicks?: number };
 
 const GOOGLE_APP_KEY =
   process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ||
@@ -234,6 +237,9 @@ function buildBotReply(result: RecommendationResult, locationUnavailable: boolea
     }
     return "조건에 맞는 매장을 찾지 못했어요. 지역이나 취향을 조금 넓혀 다시 말해 주세요.";
   }
+  if (result.recommendations.every(({ shop }) => hasPlaceholderDetails(shop))) {
+    return `${scope} ${count}곳을 찾았어요. 아직 메뉴를 확인하지 못한 곳이라 취향에 맞는지는 방문 전에 확인해 주세요.`;
+  }
   if (locationUnavailable) {
     return `위치를 확인하지 못해 ${scope} 조건에 가까운 ${count}곳을 골랐어요. 위치 권한을 허용하면 실제 가까운 순으로 다시 추천할게요.`;
   }
@@ -297,6 +303,20 @@ export function getShopMarkerColor(shop: RamenShop): string {
   }
 }
 
+function markerAppearance(google: GoogleNamespace, shop: RamenShop, selected: boolean) {
+  return {
+    zIndex: selected ? 999 : 10,
+    icon: {
+      path: google.maps.SymbolPath.CIRCLE,
+      scale: selected ? 12 : 8.5,
+      fillColor: getShopMarkerColor(shop),
+      fillOpacity: 1,
+      strokeColor: "#ffffff",
+      strokeWeight: selected ? 3.5 : 2,
+    },
+  };
+}
+
 function RamenCard({
   shop,
   selected,
@@ -310,6 +330,7 @@ function RamenCard({
   popularRank?: number;
   onSelect: (shop: RamenShop) => void;
 }) {
+  const placeholder = hasPlaceholderDetails(shop);
   return (
     <button
       className={`ramen-card${selected ? " is-selected" : ""}`}
@@ -318,44 +339,25 @@ function RamenCard({
       aria-pressed={selected}
       data-testid={`shop-${shop.id}`}
     >
-      <span className="ramen-card-topline">
-        {popularRank ? (
-          <span className="popular-badge">🔥 TOP {popularRank}</span>
-        ) : (
-          <span className={`demo-kicker${shop.dataStatus === "verified" ? " verified-kicker" : ""}`}>
-            {shop.dataStatus === "verified" ? "VERIFIED" : "UNVERIFIED"}
+      <span className="ramen-card-head">
+        <span className="ramen-card-title">{shop.name}</span>
+        {popularRank ? <span className="popular-badge">🔥 TOP {popularRank}</span> : null}
+        {distanceKm !== null ? (
+          <span className="ramen-card-distance">{formatDistance(distanceKm)}</span>
+        ) : null}
+      </span>
+      <span className="ramen-card-meta">{shop.address}</span>
+      {placeholder ? (
+        <span className="ramen-card-pending">메뉴 확인 전</span>
+      ) : (
+        <span className="ramen-card-menu">
+          <span className={`broth-style-badge broth-${shop.brothStyle}`}>
+            {BROTH_STYLE_LABELS[shop.brothStyle]}
           </span>
-        )}
-        <span className="rating">
-          {shop.dataStatus === "verified" ? "사용자 검증" : `★ ${shop.rating.toFixed(1)}`}
+          <span className="ramen-card-signature">{shop.signature}</span>
+          <strong>{formatPrice(shop.price)}</strong>
         </span>
-      </span>
-      <span className="ramen-card-title">{shop.name}</span>
-      <span className="ramen-card-menu">
-        {shop.signature}
-        <strong>{formatPrice(shop.price)}</strong>
-      </span>
-      <span className="ramen-card-meta">
-        {shop.region} {shop.district}
-        <i aria-hidden="true" />
-        {shop.tags.slice(0, 2).join(" · ")}
-      </span>
-      {distanceKm !== null ? (
-        <span className="ramen-card-distance">⌖ 내 위치에서 직선 {formatDistance(distanceKm)}</span>
-      ) : null}
-      <span
-        className="type-dots"
-        aria-label={`대표 메뉴 분류: ${BROTH_STYLE_LABELS[shop.brothStyle]}; 종류: ${shop.types.map((type) => RAMEN_TYPE_LABELS[type]).join(", ")}`}
-      >
-        <span className={`broth-style-badge broth-${shop.brothStyle}`}>
-          {BROTH_STYLE_LABELS[shop.brothStyle]}
-        </span>
-        {shop.types.map((type) => (
-          <span className={`type-dot type-${type}`} key={type}>
-            {RAMEN_TYPE_LABELS[type]}
-          </span>
-        ))}
-      </span>
+      )}
     </button>
   );
 }
@@ -380,23 +382,31 @@ export default function Home() {
   const [locationStatus, setLocationStatus] = useState<LocationStatus>("idle");
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [submitOpen, setSubmitOpen] = useState(false);
-  const [popularShops, setPopularShops] = useState<any[]>([]);
+  const [popularShops, setPopularShops] = useState<PopularShop[]>([]);
+  const [popularStatus, setPopularStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
-  const fetchPopular = useCallback(() => {
-    fetch("/api/popular", { cache: "no-store" })
-      .then(async (res) => {
-        if (res.ok) {
-          const data = await res.json();
-          if (data.success && Array.isArray(data.popular)) {
-            setPopularShops(data.popular);
-          }
+  const fetchPopular = useCallback(async () => {
+    // 첫 요청은 서버 콜드 스타트로 실패할 수 있어 한 번 더 시도한다.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetch("/api/popular", { cache: "no-store" });
+        const data = await res.json();
+        if (res.ok && data.success && Array.isArray(data.popular)) {
+          setPopularShops(data.popular);
+          setPopularStatus("ready");
+          return;
         }
-      })
-      .catch(() => {});
+      } catch {
+        // 아래에서 재시도
+      }
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    setPopularStatus((current) => (current === "ready" ? current : "error"));
   }, []);
 
   useEffect(() => {
-    fetchPopular();
+    void fetchPopular();
   }, [fetchPopular]);
 
   useEffect(() => {
@@ -429,7 +439,9 @@ export default function Home() {
   const mapRef = useRef<any>(null);
   const googleRef = useRef<GoogleNamespace | null>(null);
   const clustererRef = useRef<unknown>(null);
-  const markersRef = useRef<unknown[]>([]);
+  const markersRef = useRef<Map<string, { marker: any; shop: RamenShop }>>(new Map());
+  const selectedIdRef = useRef<string | null>(null);
+  const shopPanelRef = useRef<HTMLElement | null>(null);
   const userLocationOverlayRef = useRef<{ setMap: (map: unknown | null) => void } | null>(null);
   const locationRequestRef = useRef<Promise<Coordinates | null> | null>(null);
   const pendingChatRef = useRef(false);
@@ -484,12 +496,14 @@ export default function Home() {
       );
       const matchesQuery = !query || haystack.includes(query);
       const matchesRegion = region === "전국" || shop.region === region;
+      // 메뉴가 확인되지 않은 매장은 종류를 알 수 없으므로 메뉴 필터 결과에서 뺀다.
+      const menuKnown = !hasPlaceholderDetails(shop);
       const matchesType =
         selectedTypes.length === 0 ||
-        selectedTypes.some((type) => shop.types.includes(type));
+        (menuKnown && selectedTypes.some((type) => shop.types.includes(type)));
       const matchesBrothStyle =
         selectedBrothStyles.length === 0 ||
-        selectedBrothStyles.includes(shop.brothStyle);
+        (menuKnown && selectedBrothStyles.includes(shop.brothStyle));
       return matchesQuery && matchesRegion && matchesType && matchesBrothStyle;
     });
   }, [region, search, selectedBrothStyles, selectedTypes, shops]);
@@ -498,6 +512,8 @@ export default function Home() {
     () => shops.find((shop) => shop.id === selectedId) ?? null,
     [selectedId, shops],
   );
+
+  const selectedPlaceholder = selectedShop ? hasPlaceholderDetails(selectedShop) : false;
 
   const displayedShops = useMemo(() => {
     const query = normalized(search);
@@ -571,6 +587,7 @@ export default function Home() {
 
   const selectShop = useCallback((shop: RamenShop) => {
     setSelectedId(shop.id);
+    setMobileListOpen(false);
     fetch("/api/popular", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -579,6 +596,13 @@ export default function Home() {
       .then(() => fetchPopular())
       .catch(() => {});
   }, [fetchPopular]);
+
+  // 마커 효과보다 먼저 실행되어야 하므로 지도 효과들 위에 둔다.
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  const activeFilterCount = selectedTypes.length + selectedBrothStyles.length;
 
   const popularRankMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -675,49 +699,62 @@ export default function Home() {
     const google = googleRef.current;
     const map = mapRef.current;
 
-    markersRef.current.forEach((marker) => (marker as any).setMap(null));
+    markersRef.current.forEach(({ marker }) => marker.setMap(null));
+    markersRef.current = new Map();
 
     const bounds = new google.maps.LatLngBounds();
-    const markers = filteredShops.map((shop) => {
+    filteredShops.forEach((shop) => {
       const position = { lat: shop.lat, lng: shop.lng };
-      const isSelected = shop.id === selectedId;
-      const styleColor = getShopMarkerColor(shop);
 
       const marker = new google.maps.Marker({
         position,
         map,
         title: `${shop.name} (${shop.signature})`,
-        zIndex: isSelected ? 999 : 10,
-        icon: {
-          path: google.maps.SymbolPath.CIRCLE,
-          scale: isSelected ? 12 : 8.5,
-          fillColor: styleColor,
-          fillOpacity: 1,
-          strokeColor: "#ffffff",
-          strokeWeight: isSelected ? 3.5 : 2,
-        },
+        ...markerAppearance(google, shop, shop.id === selectedIdRef.current),
       });
 
       bounds.extend(position);
       marker.addListener("click", () => selectShop(shop));
-      return marker;
+      markersRef.current.set(shop.id, { marker, shop });
     });
 
-    markersRef.current = markers;
-    if (markers.length) {
-      if (markers.length === 1) {
-        map.panTo({ lat: filteredShops[0].lat, lng: filteredShops[0].lng });
-        map.setZoom(14);
-      } else {
-        map.fitBounds(bounds, { top: 40, right: 40, bottom: 40, left: 40 });
-      }
+    // 매장을 보고 있을 때는 전체 범위로 되돌리지 않는다.
+    if (selectedIdRef.current || !filteredShops.length) return;
+    if (filteredShops.length === 1) {
+      map.setZoom(14);
+      map.setCenter({ lat: filteredShops[0].lat, lng: filteredShops[0].lng });
+    } else {
+      map.fitBounds(bounds, { top: 40, right: 40, bottom: 40, left: 40 });
     }
-  }, [filteredShops, mapStatus, selectShop, selectedId]);
+  }, [filteredShops, mapStatus, selectShop]);
+
+  // 선택이 바뀌면 마커를 다시 만들지 않고 모양만 바꾼다.
+  useEffect(() => {
+    const google = googleRef.current;
+    if (mapStatus !== "ready" || !google || !selectedId) return;
+    const entry = markersRef.current.get(selectedId);
+    entry?.marker.setOptions(markerAppearance(google, entry.shop, true));
+    return () => {
+      entry?.marker.setOptions(markerAppearance(google, entry.shop, false));
+    };
+  }, [mapStatus, selectedId]);
 
   useEffect(() => {
-    if (!selectedShop || mapStatus !== "ready" || !mapRef.current) return;
-    mapRef.current.panTo({ lat: selectedShop.lat, lng: selectedShop.lng });
-    mapRef.current.setZoom(14);
+    const map = mapRef.current;
+    if (!selectedShop || mapStatus !== "ready" || !map) return;
+    // panTo 직후 setZoom 을 부르면 이동이 취소되므로 확대한 뒤 바로 중심을 옮긴다.
+    map.setZoom(14);
+    map.setCenter({ lat: selectedShop.lat, lng: selectedShop.lng });
+
+    // 상세 패널에 마커가 가리지 않도록 남는 공간 가운데로 옮긴다.
+    const panel = shopPanelRef.current;
+    const mapElement = mapElementRef.current;
+    if (!panel || !mapElement) return;
+    if (window.matchMedia("(max-width: 820px)").matches) {
+      map.panBy(0, Math.min(panel.offsetHeight, mapElement.offsetHeight * 0.6) / 2);
+    } else {
+      map.panBy(-(panel.offsetLeft + panel.offsetWidth) / 2, 0);
+    }
   }, [mapStatus, selectedShop]);
 
   useEffect(() => {
@@ -940,35 +977,62 @@ export default function Home() {
                   ))}
                 </select>
               </label>
-              <button className="reset-button" type="button" onClick={resetFilters}>
-                초기화
+              <button
+                className={`filter-toggle${activeFilterCount ? " has-active" : ""}`}
+                type="button"
+                aria-expanded={filtersOpen}
+                aria-controls="menu-filters"
+                onClick={() => setFiltersOpen((open) => !open)}
+              >
+                메뉴 필터{activeFilterCount ? ` ${activeFilterCount}` : ""}
+                <span aria-hidden="true">{filtersOpen ? "▴" : "▾"}</span>
               </button>
+              {search || region !== "전국" || activeFilterCount ? (
+                <button className="reset-button" type="button" onClick={resetFilters}>
+                  초기화
+                </button>
+              ) : null}
             </div>
 
-            {popularShops.length > 0 && (
-              <div className="popular-section">
-                <div className="popular-title">
-                  <span>🔥 실시간 인기 라멘집</span>
-                  <small>LIVE</small>
-                </div>
-                <div className="popular-chips">
-                  {popularShops.map((shop, idx) => (
-                    <button
-                      key={shop.id}
-                      className="popular-chip"
-                      type="button"
-                      onClick={() => selectShop(shop)}
-                    >
-                      <span className="popular-rank">#{idx + 1}</span>
-                      <span className="popular-name">{shop.name}</span>
-                      {shop.clicks ? <span className="popular-count">{shop.clicks}회</span> : null}
-                    </button>
-                  ))}
-                </div>
+            <div className="popular-section" aria-busy={popularStatus === "loading"}>
+              <strong className="popular-title">🔥 인기</strong>
+              <div className="popular-chips">
+                {popularShops.map((shop, idx) => (
+                  <button
+                    key={shop.id}
+                    className="popular-chip"
+                    type="button"
+                    onClick={() => selectShop(shop)}
+                  >
+                    <span className="popular-rank">{idx + 1}</span>
+                    <span className="popular-name">{shop.name}</span>
+                    {shop.clicks ? <span className="popular-count">{shop.clicks}회</span> : null}
+                  </button>
+                ))}
+                {popularShops.length === 0 && popularStatus === "loading"
+                  ? [0, 1, 2].map((item) => (
+                      <span className="popular-chip popular-skeleton" key={item} aria-hidden="true" />
+                    ))
+                  : null}
+                {popularShops.length === 0 && popularStatus === "ready" ? (
+                  <span className="popular-message">아직 집계된 매장이 없어요</span>
+                ) : null}
+                {popularStatus === "error" ? (
+                  <button
+                    className="popular-chip"
+                    type="button"
+                    onClick={() => {
+                      setPopularStatus("loading");
+                      void fetchPopular();
+                    }}
+                  >
+                    랭킹을 못 불러왔어요 · 다시 시도
+                  </button>
+                ) : null}
               </div>
-            )}
+            </div>
 
-            <div className="filter-groups">
+            <div className="filter-groups" id="menu-filters" hidden={!filtersOpen}>
               <div className="filter-group">
                 <div className="filter-heading">
                   <span>메뉴로 골라보기</span>
@@ -1025,7 +1089,9 @@ export default function Home() {
               <strong>{region === "전국" ? "전국" : region} 라멘</strong>
               <span>{filteredShops.length}곳</span>
             </div>
-            <span className="demo-badge">미검증</span>
+            <span className="results-sort">
+              {search.trim() ? "관련도순" : userLocation ? "가까운순" : "등록순"}
+            </span>
           </div>
 
           <div className="results-list" data-testid="shop-list">
@@ -1176,13 +1242,17 @@ export default function Home() {
           ) : null}
 
           {selectedShop ? (
-            <article className="selected-shop-panel" aria-live="polite">
+            <article className="selected-shop-panel" aria-live="polite" ref={shopPanelRef}>
               <button className="panel-close" type="button" onClick={() => setSelectedId(null)} aria-label="매장 상세 닫기">×</button>
               <div className="selected-shop-head">
                 <span className="shop-number">#{String(shops.indexOf(selectedShop) + 1).padStart(2, "0")}</span>
                 <div>
                   <small>
-                    {selectedShop.region} · {selectedShop.district} · {selectedShop.dataStatus === "verified" ? "검증 실데이터" : "DEMO"}
+                    {[
+                      selectedShop.region,
+                      selectedShop.district,
+                      selectedShop.dataStatus === "verified" ? "검증 실데이터" : "미검증",
+                    ].filter(Boolean).join(" · ")}
                     {selectedDistance !== null
                       ? ` · 직선 ${formatDistance(selectedDistance)}`
                       : ""}
@@ -1190,35 +1260,32 @@ export default function Home() {
                   <h2>{selectedShop.name}</h2>
                 </div>
               </div>
+              {selectedPlaceholder ? (
+                <div className="menu-pending">
+                  <strong>메뉴와 가격을 아직 확인하지 못했어요</strong>
+                  <p>위치만 확인된 매장이에요. 메뉴는 아래 링크에서 확인해 주세요.</p>
+                  {selectedShop.source_url ? (
+                    <a href={selectedShop.source_url.replace("http://", "https://")} target="_blank" rel="noreferrer">
+                      카카오맵에서 메뉴 보기 ↗
+                    </a>
+                  ) : null}
+                </div>
+              ) : (
+                <>
               <div className="signature-box">
                 <span>대표 한 그릇 · {BROTH_STYLE_LABELS[selectedShop.brothStyle]}</span>
                 <strong>{selectedShop.signature}</strong>
                 <b>{formatPrice(selectedShop.price)}</b>
               </div>
-
-              {selectedShop.menuList && selectedShop.menuList.length > 0 ? (
-                <div className="full-menu-section" style={{ marginTop: "14px", borderTop: "1px solid #e5e7eb", paddingTop: "14px" }}>
-                  <h3 style={{ fontSize: "14px", fontWeight: 800, color: "#111827", marginBottom: "10px", display: "flex", alignItems: "center", gap: "8px" }}>
-                    <span>🍜 매장 전체 메뉴판</span>
-                    <small style={{ fontSize: "12px", color: "#6b7280", fontWeight: 600 }}>({selectedShop.menuList.length}개 메뉴)</small>
-                  </h3>
-                  <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                    {selectedShop.menuList.map((item, idx) => (
-                      <div key={idx} style={{ background: "#ffffff", border: "1px solid #e2e8f0", borderRadius: "10px", padding: "10px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", boxShadow: "0 1px 3px rgba(0,0,0,0.05)" }}>
-                        <div style={{ paddingRight: "10px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                            <strong style={{ fontSize: "14px", fontWeight: 800, color: "#111827", letterSpacing: "-0.01em" }}>{item.name}</strong>
-                            {item.isSignature ? <span style={{ background: "#e54820", color: "#ffffff", fontSize: "10px", padding: "2px 6px", borderRadius: "4px", fontWeight: 800 }}>대표</span> : null}
-                            {item.spiciness && item.spiciness > 0 ? <span style={{ background: "#dc2626", color: "#ffffff", fontSize: "10px", padding: "2px 6px", borderRadius: "4px", fontWeight: 700 }}>🌶️ 매콤</span> : null}
-                          </div>
-                          {item.description ? <p style={{ fontSize: "12px", color: "#374151", lineHeight: 1.4, marginTop: "4px", margin: "4px 0 0 0", fontWeight: 500 }}>{item.description}</p> : null}
-                        </div>
-                        <span style={{ fontSize: "14px", fontWeight: 800, color: "#d97706", whiteSpace: "nowrap" }}>{formatPrice(item.price)}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
+                  {getDisplayMenu(selectedShop).filter((item) => !item.isSignature).map((item) => (
+                    <div className="menu-row" key={item.name}>
+                      <span>{item.name}</span>
+                      <b>{formatPrice(item.price)}</b>
+                    </div>
+                  ))}
+                  {selectedShop.dataStatus !== "verified" ? (
+                    <p className="menu-caution">대표 메뉴와 가격은 실제와 다를 수 있어요.</p>
+                  ) : null}
               <div className="taste-meter" aria-label={`국물 농도 ${selectedShop.body}점, 매운맛 ${selectedShop.spiciness}점`}>
                 <div>
                   <span>국물 농도</span>
@@ -1229,6 +1296,8 @@ export default function Home() {
                   <i>{Array.from({ length: 5 }).map((_, index) => <em className={index < selectedShop.spiciness ? "filled spicy" : ""} key={index} />)}</i>
                 </div>
               </div>
+                </>
+              )}
               <p className="shop-address">{selectedShop.address}</p>
               {selectedShop.dataStatus === "verified" && selectedShop.sourceUrl ? (
                 <a className="verified-source-link" href={selectedShop.sourceUrl} target="_blank" rel="noreferrer">
@@ -1236,7 +1305,11 @@ export default function Home() {
                 </a>
               ) : null}
               <div className="shop-actions">
-                <span>{selectedShop.hours} · {selectedShop.closed}</span>
+                <span>
+                  {selectedPlaceholder
+                    ? "영업시간 확인 필요"
+                    : `${selectedShop.hours} · 휴무 ${selectedShop.closed}`}
+                </span>
                 <a
                   href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(selectedShop.name)}+${selectedShop.lat},${selectedShop.lng}`}
                   target="_blank"
