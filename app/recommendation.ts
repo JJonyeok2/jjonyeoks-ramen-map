@@ -6,6 +6,7 @@ import {
   type Region,
   type BrothBase,
 } from "./ramen-data.ts";
+import { hasPlaceholderDetails } from "./shop-quality.ts";
 
 export type Coordinates = {
   lat: number;
@@ -204,6 +205,48 @@ export function analyzeRecommendationIntent(prompt: string): RecommendationInten
   };
 }
 
+const MENU_NAME_PATTERN =
+  /쇼유|간장|시오|소금|미소|된장|돈코츠|츠케|마제|지로|담백|진하|묵직|꾸덕|농후/;
+
+function hasTasteRequest(input: string, intent: RecommendationIntent) {
+  return (
+    intent.detectedEmotion !== "general" ||
+    intent.spicy ||
+    intent.avoidSpicy ||
+    intent.avoidRich ||
+    intent.wantsChintan ||
+    intent.wantsPaitan ||
+    intent.wantsTsukemen ||
+    intent.wantsDry ||
+    intent.preferredBases.length > 0 ||
+    intent.preferredBody !== null ||
+    MENU_NAME_PATTERN.test(input)
+  );
+}
+
+/**
+ * 추천 후보를 고른다. 메뉴가 확인되지 않은 매장은 맛을 근거로 추천하지 않는다.
+ * - 채식·돼지고기 제외: 확인된 매장만 (없으면 빈 배열)
+ * - 맛 요청: 확인된 매장 우선, 그 지역에 없으면 위치만 확인된 매장
+ * - 그 외(근처, 지역만 물은 경우): 전체
+ */
+export function selectCandidatePool(
+  shops: RamenShop[],
+  prompt: string,
+  intent: RecommendationIntent,
+  userLocation: Coordinates | null,
+): RamenShop[] {
+  const known = shops.filter((shop) => !hasPlaceholderDetails(shop));
+  if (intent.vegetarian || intent.avoidPork) return known;
+  if (!hasTasteRequest(normalizeText(prompt), intent)) return shops;
+
+  const reachable =
+    intent.nearby && userLocation
+      ? known.filter((shop) => distanceBetweenKm(userLocation, shop) <= 10)
+      : known;
+  return reachable.length ? reachable : shops.filter(hasPlaceholderDetails);
+}
+
 export function hasKaraiMenu(shop: RamenShop) {
   return normalizeText([shop.signature, ...shop.tags].join(" ")).includes("카라이");
 }
@@ -247,6 +290,7 @@ function preferenceScore(
   input: string,
   intent: RecommendationIntent,
 ) {
+  if (hasPlaceholderDetails(shop)) return 0;
   let score = shop.rating * 10;
   if (shop.aiProfile) {
     if (intent.stressRelief) score += shop.aiProfile.stress_relief * 25;
@@ -278,6 +322,8 @@ export function getRecommendationReason(
   prompt: string,
   strategy: RecommendationStrategy = "taste",
 ) {
+  if (hasPlaceholderDetails(shop)) return "위치만 확인된 매장 · 메뉴 확인 필요";
+
   const input = normalizeText(prompt);
   const intent = analyzeRecommendationIntent(prompt);
   const reasons: string[] = [];
@@ -319,6 +365,9 @@ export function getRecommendationReason(
 }
 
 export function generateOneLiner(intent: RecommendationIntent, shop: RamenShop): string {
+  if (hasPlaceholderDetails(shop)) {
+    return "아직 메뉴를 확인하지 못한 곳이에요. 방문 전에 메뉴를 확인해 주세요.";
+  }
   if (intent.stressRelief) {
     if (intent.avoidSpicy || shop.brothStyle === "chintan") {
       return "스트레스 받으셨군요. 차분하고 맑은 국물로 속과 마음을 어루만져 보세요 🍃";
@@ -349,14 +398,19 @@ export function recommendShops(
     intent.mentionedRegion ??
     (intent.nearby && userLocation ? "전국" : activeRegion);
 
-  let candidates = shops.filter(
-    (shop) => targetRegion === "전국" || shop.region === targetRegion,
+  let candidates = selectCandidatePool(
+    shops.filter((shop) => targetRegion === "전국" || shop.region === targetRegion),
+    prompt,
+    intent,
+    userLocation,
   );
+  // 위치만 확인된 매장뿐이면 맛 조건을 적용할 근거가 없으므로 거리순으로만 고른다.
+  const menuUnknown = candidates.length > 0 && candidates.every(hasPlaceholderDetails);
 
-  if (intent.avoidSpicy) {
+  if (!menuUnknown && intent.avoidSpicy) {
     candidates = candidates.filter((shop) => shop.spiciness <= 1);
   }
-  if (intent.avoidRich) {
+  if (!menuUnknown && intent.avoidRich) {
     candidates = candidates.filter((shop) => !shop.types.includes("jiro") && shop.body <= 4);
   }
   if (/채식|비건/.test(input)) {
@@ -368,7 +422,9 @@ export function recommendShops(
 
   let brothMatch: BrothStyle | null = null;
   
-  if (intent.wantsTsukemen) {
+  if (menuUnknown) {
+    // 맛 필터 없음
+  } else if (intent.wantsTsukemen) {
     const matched = candidates.filter((shop) => shop.types.includes("tsukemen"));
     if (matched.length > 0) candidates = matched;
   } else if (intent.wantsDry) {
@@ -376,7 +432,9 @@ export function recommendShops(
     if (matched.length > 0) candidates = matched;
   }
 
-  if (intent.wantsChintan) {
+  if (menuUnknown) {
+    // 맛 필터 없음
+  } else if (intent.wantsChintan) {
     const matched = candidates.filter((shop) => shop.brothStyle === "chintan" || shop.types.includes("shoyu") || shop.types.includes("shio"));
     if (matched.length > 0) {
       candidates = matched;
@@ -391,7 +449,9 @@ export function recommendShops(
   }
 
   let strategy: RecommendationStrategy = "taste";
-  if (intent.wantsKarai) {
+  if (menuUnknown) {
+    // 맛 필터 없음
+  } else if (intent.wantsKarai) {
     const karaiMatches = candidates.filter(hasKaraiMenu);
     const spicyFallbacks = candidates.filter((shop) => shop.spiciness >= 3);
     if (karaiMatches.length) {
